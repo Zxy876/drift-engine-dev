@@ -230,3 +230,57 @@ def test_spawnfragment_route_preserves_world_patch_shape_through_runtime_action_
     assert body.get("fragment_count") == 1
     assert body.get("event_count") == 2
     assert body.get("world_patch") == expected_patch
+    runtime_actions = body.get("runtime_actions")
+    assert isinstance(runtime_actions, list)
+    assert len(runtime_actions) == 2
+    assert runtime_actions[0]["type"] == "spawn_entity"
+    assert "payload" in runtime_actions[0]
+    assert runtime_actions[0]["payload"].get("entity_type") == "villager"
+    assert runtime_actions[1]["type"] == "place_block"
+    assert "payload" in runtime_actions[1]
+
+
+def test_debug_runtime_actions_endpoint_returns_ir():
+    scene_output = {
+        "scene_plan": {
+            "fragments": [{"fragment_id": "forest_camp_alpha"}],
+        },
+        "event_plan": [
+            {
+                "event_id": "npc_debug_1",
+                "type": "spawn_npc",
+                "data": {"npc_template": "wanderer"},
+                "anchor": {"ref": "camp_center", "world": "world"},
+            },
+            {
+                "event_id": "structure_debug_1",
+                "type": "spawn_structure",
+                "data": {"template": "camp_small"},
+                "anchor": {"ref": "camp_edge", "world": "world"},
+            },
+        ],
+    }
+
+    with (
+        patch("app.api.world_api._scene_generation_for_player", return_value={"scene_theme": "camp"}),
+        patch("app.api.story_api.build_scene_events", return_value=scene_output),
+    ):
+        with TestClient(app) as client:
+            response = client.get(
+                "/world/debug/runtime_actions/debug_player",
+                params={"scene_theme": "camp"},
+            )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body.get("status") == "ok"
+    assert body.get("player_id") == "debug_player"
+    assert body.get("scene_theme") == "camp"
+    runtime_actions = body.get("runtime_actions")
+    assert isinstance(runtime_actions, list)
+    assert body.get("action_count") == len(runtime_actions)
+    assert len(runtime_actions) == 2
+    assert runtime_actions[0]["type"] == "spawn_entity"
+    assert "payload" in runtime_actions[0]
+    assert runtime_actions[1]["type"] == "place_structure"
+    assert "payload" in runtime_actions[1]

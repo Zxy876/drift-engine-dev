@@ -2359,6 +2359,7 @@ def story_spawn_fragment(player_id: str, payload: Optional[SpawnFragmentRequest]
     from app.api.story_api import (
         build_scene_events,
         _scene_event_plan_to_world_patch,
+        _scene_event_plan_to_runtime_actions,
         _scene_inventory_state_from_event_log,
         _scene_meta_payload,
         _selection_context_from_scene_generation,
@@ -2462,6 +2463,8 @@ def story_spawn_fragment(player_id: str, payload: Optional[SpawnFragmentRequest]
 
     world_patch = scene_patch if isinstance(scene_patch, dict) else {}
     has_patch = bool(world_patch)
+    runtime_actions = _scene_event_plan_to_runtime_actions(scene_output)
+    runtime_actions_ir = [a.to_dict() for a in runtime_actions] if isinstance(runtime_actions, list) else []
 
     logger.info(
         "story_spawn_fragment",
@@ -2490,6 +2493,7 @@ def story_spawn_fragment(player_id: str, payload: Optional[SpawnFragmentRequest]
         "fragment_count": len(fragments),
         "event_count": len(event_plan),
         "scene": scene_output,
+        "runtime_actions": runtime_actions_ir,
         "world_patch": world_patch,
         "auto_bootstrap": auto_bootstrap,
         "fallback": {
@@ -2499,6 +2503,49 @@ def story_spawn_fragment(player_id: str, payload: Optional[SpawnFragmentRequest]
             "policy": fallback_policy,
             "require_seed_resources": require_seed_resources,
         },
+    }
+
+
+@router.get("/debug/runtime_actions/{player_id}")
+def debug_runtime_actions(player_id: str, scene_theme: Optional[str] = None):
+    """RuntimeAction Inspector: build scene events for a player and return the RuntimeAction IR
+    without applying any changes to the world. Useful for debugging the runtime action pipeline."""
+    normalized_player = str(player_id or "").strip()
+    if not normalized_player:
+        raise HTTPException(status_code=400, detail="player_id is required")
+
+    resolved_scene_theme = (
+        str(scene_theme or os.environ.get("DRIFT_DEFAULT_SCENE_THEME", "camp") or "camp").strip() or "camp"
+    )
+
+    from app.api.story_api import (
+        build_scene_events,
+        _scene_event_plan_to_runtime_actions,
+        _selection_context_from_scene_generation,
+    )
+
+    scene_generation = _scene_generation_for_player(normalized_player) or {}
+    selection_context = _selection_context_from_scene_generation(scene_generation)
+
+    scene_output = build_scene_events(
+        player_id=normalized_player,
+        scene_theme=resolved_scene_theme,
+        theme_override=None,
+        scene_hint=None,
+        text=f"spawn fragment {resolved_scene_theme}",
+        anchor=None,
+        player_position=None,
+        selection_context=selection_context if selection_context else None,
+    )
+
+    actions = _scene_event_plan_to_runtime_actions(scene_output)
+
+    return {
+        "status": "ok",
+        "player_id": normalized_player,
+        "scene_theme": resolved_scene_theme,
+        "action_count": len(actions),
+        "runtime_actions": [a.to_dict() for a in actions],
     }
 
 
