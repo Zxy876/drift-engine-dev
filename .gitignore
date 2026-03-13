@@ -17,7 +17,7 @@ node_modules/
 .env
 
 # Minecraft/Drift runtime
-world/
+/world/
 logs/
 server/
 *.pid
