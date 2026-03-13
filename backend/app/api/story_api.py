@@ -21,10 +21,13 @@ from app.core.executor.plugin_payload_v1 import build_plugin_payload_v1
 from app.core.executor.plugin_payload_v2 import build_plugin_payload_v2_with_trace, PayloadV2BuildError
 from app.core.narrative.semantic_engine import infer_semantic_from_text
 from app.core.runtime.resource_canonical import normalize_inventory_resource_token
+from app.core.runtime_ir.minecraft_adapter import MinecraftAdapter
+from app.core.runtime_ir.runtime_action import PlaceBlock, PlaceStructure, RuntimeAction, SpawnEntity
 from app.core.trng.graph_state import GraphState, InternalState
 from app.core.trng.transaction import TransactionShell
 
 router = APIRouter(prefix="/story")
+_SCENE_RUNTIME_ADAPTER = MinecraftAdapter()
 
 
 class PayloadV1BuildError(Exception):
@@ -2496,9 +2499,9 @@ def _scene_build_directives_for_structure(template: str, *, base_offset: Dict[st
     ]
 
 
-def _scene_event_plan_to_world_patch(scene_output: Dict[str, Any] | None) -> Dict[str, Any]:
+def _scene_selected_event_plan(scene_output: Dict[str, Any] | None) -> List[Dict[str, Any]]:
     if not isinstance(scene_output, dict):
-        return {}
+        return []
 
     patch_mode = str(scene_output.get("patch_mode") or "full").strip().lower()
     event_plan = scene_output.get("event_plan")
@@ -2508,17 +2511,19 @@ def _scene_event_plan_to_world_patch(scene_output: Dict[str, Any] | None) -> Dic
             event_plan = incremental_plan
 
     if not isinstance(event_plan, list) or not event_plan:
-        return {}
+        return []
 
-    spawn_multi: list[Dict[str, Any]] = []
-    build_multi: list[Dict[str, Any]] = []
-    blocks: list[Dict[str, Any]] = []
-    structures: list[Dict[str, Any]] = []
+    return [event for event in event_plan if isinstance(event, dict)]
+
+
+def _scene_event_plan_to_runtime_actions(scene_output: Dict[str, Any] | None) -> List[RuntimeAction]:
+    event_plan = _scene_selected_event_plan(scene_output)
+    if not event_plan:
+        return []
+
+    actions: List[RuntimeAction] = []
 
     for event in event_plan:
-        if not isinstance(event, dict):
-            continue
-
         event_type = str(event.get("type") or "").strip().lower()
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         anchor = event.get("anchor") if isinstance(event.get("anchor"), dict) else {}
@@ -2531,81 +2536,92 @@ def _scene_event_plan_to_world_patch(scene_output: Dict[str, Any] | None) -> Dic
         if event_type == "spawn_npc":
             npc_template = str(data.get("npc_template") or "wanderer")
 
-            spawn_directive: Dict[str, Any] = {
-                "type": "villager",
+            action_payload: Dict[str, Any] = {
                 "name": _scene_npc_name_for_template(npc_template),
-                "offset": offset,
-                "_scene_event_id": event_id,
+                "event_id": event_id,
+                "npc_template": npc_template,
             }
-
             if world_name:
-                spawn_directive["world"] = world_name
+                action_payload["world"] = world_name
 
-            spawn_multi.append(spawn_directive)
+            actions.append(
+                SpawnEntity(
+                    entity_type="villager",
+                    position=offset,
+                    payload=action_payload,
+                )
+            )
             continue
 
         if event_type in {"spawn_block", "spawn_fire"}:
             block_name = str(data.get("block") or ("campfire" if event_type == "spawn_fire" else "oak_planks"))
-
-            block_directive: Dict[str, Any] = {
-                "type": block_name,
-                "offset": offset,
-                "_scene_event_id": event_id,
-            }
-            if world_name:
-                block_directive["world"] = world_name
-            blocks.append(block_directive)
-
+            material = _scene_material_for_block(block_name)
             build_directive: Dict[str, Any] = {
                 "shape": "line",
                 "size": 1,
-                "material": _scene_material_for_block(block_name),
+                "material": material,
                 "offset": dict(offset),
-                "_scene_event_id": event_id,
             }
             if world_name:
                 build_directive["world"] = world_name
-            build_multi.append(build_directive)
+
+            action_payload = {
+                "event_id": event_id,
+                "material": material,
+                "build_directive": build_directive,
+            }
+            if world_name:
+                action_payload["world"] = world_name
+
+            actions.append(
+                PlaceBlock(
+                    block_type=block_name,
+                    position=offset,
+                    payload=action_payload,
+                )
+            )
             continue
 
         if event_type == "spawn_structure":
             template = str(data.get("template") or data.get("name") or event.get("name") or "camp_small")
+            build_directives = [
+                dict(build_shape)
+                for build_shape in _scene_build_directives_for_structure(template, base_offset=offset)
+            ]
 
-            structure_directive: Dict[str, Any] = {
-                "template": template,
-                "offset": offset,
-                "_scene_event_id": event_id,
+            action_payload = {
+                "event_id": event_id,
+                "build_directives": build_directives,
             }
             if isinstance(data.get("scene_variant"), str) and data.get("scene_variant"):
-                structure_directive["scene_variant"] = str(data.get("scene_variant"))
+                action_payload["scene_variant"] = str(data.get("scene_variant"))
             if world_name:
-                structure_directive["world"] = world_name
-            structures.append(structure_directive)
+                action_payload["world"] = world_name
 
-            for build_shape in _scene_build_directives_for_structure(template, base_offset=offset):
-                executable_directive: Dict[str, Any] = dict(build_shape)
-                executable_directive["_scene_event_id"] = event_id
-                if world_name and "world" not in executable_directive:
-                    executable_directive["world"] = world_name
-                build_multi.append(executable_directive)
-            continue
+            actions.append(
+                PlaceStructure(
+                    structure_id=template,
+                    position=offset,
+                    payload=action_payload,
+                )
+            )
 
-    if not spawn_multi and not build_multi and not blocks and not structures:
+    return actions
+
+
+def _runtime_actions_to_world_patch(actions: List[RuntimeAction] | None) -> Dict[str, Any]:
+    if not isinstance(actions, list) or not actions:
         return {}
 
-    mc_patch: Dict[str, Any] = {}
-    if spawn_multi:
-        mc_patch["spawn_multi"] = spawn_multi
-    if build_multi:
-        mc_patch["build_multi"] = build_multi
-    if blocks:
-        mc_patch["blocks"] = blocks
-    if structures:
-        mc_patch["structure"] = structures
+    return _SCENE_RUNTIME_ADAPTER.compile(actions)
 
-    return {
-        "mc": mc_patch,
-    }
+
+def _scene_event_plan_to_world_patch(scene_output: Dict[str, Any] | None) -> Dict[str, Any]:
+    runtime_actions = _scene_event_plan_to_runtime_actions(scene_output)
+    if not runtime_actions:
+        return {}
+
+    return _runtime_actions_to_world_patch(runtime_actions)
 
 
 def _merge_scene_world_patch(base_payload: Dict[str, Any], scene_patch: Dict[str, Any]) -> Dict[str, Any]:
